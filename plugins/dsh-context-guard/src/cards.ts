@@ -266,16 +266,21 @@ export function extractCardsFromEvents(events: readonly SessionEvent[]): Extract
   return cards
 }
 
-export function buildSummarizerInput(card: ExtractedCard): { system: string; user: string; maxTokens: number } {
+export function buildSummarizerInput(
+  card: ExtractedCard,
+  scale = 1,
+): { system: string; user: string; maxTokens: number } {
+  const s = Number.isFinite(scale) && scale > 0 ? Math.min(1, scale) : 1
+  const scaled = (n: number) => Math.max(64, Math.floor(n * s))
   if (card.kind === 'assistant') {
     return {
       system: SUM_ASSISTANT_SYS,
-      user: `ASSISTANT FINAL REPLY:\n${headTailBytes(card.callText, 1800, 1800)}`,
+      user: `ASSISTANT FINAL REPLY:\n${headTailBytes(card.callText, scaled(1800), scaled(1800))}`,
       maxTokens: 56,
     }
   }
-  const cTxt = headTailBytes(card.callText, 1500, 1500)
-  const rTxt = headTailBytes(card.resText, 1200, 1800)
+  const cTxt = headTailBytes(card.callText, scaled(1500), scaled(1500))
+  const rTxt = headTailBytes(card.resText, scaled(1200), scaled(1800))
   const user = rTxt ? `TOOL: ${card.tool}\nCALL:\n${cTxt}\nRESULT:\n${rTxt}` : `TOOL: ${card.tool}\nCALL:\n${cTxt}`
   return { system: SUM_ACTION_SYS, user, maxTokens: 44 }
 }

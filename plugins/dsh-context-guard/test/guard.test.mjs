@@ -645,3 +645,79 @@ test('GuardStore rejects unsupported schema_version on open', async t => {
 
   await assert.rejects(() => store.loadCards(sid), /Unsupported guard schema_version: 999/)
 })
+
+test('LlamaGuardRuntime launches summarizer with -c 8192 and retries with shrunk input on exceed_context_size_error', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'context-guard-ctx-'))
+  const origFetch = globalThis.fetch
+  t.after(async () => {
+    globalThis.fetch = origFetch
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  const runtime = new LlamaGuardRuntime({
+    storeRoot: dir,
+    llamaBuild: DEFAULT_LLAMA_BUILD,
+    autoDownloadRuntime: false,
+    autoDownloadModels: false,
+    gpuLayers: 0,
+    summarizerModelPath: join(dir, 'sum.gguf'),
+    judgeModelPath: join(dir, 'judge.gguf'),
+    judgeHeadPath: join(dir, 'head.json'),
+    embeddingModelPath: join(dir, 'emb.gguf'),
+  })
+
+  assert.deepEqual(runtime.sumServer.baseArgs, ['-c', '8192'])
+  runtime.sumServer.ensureUrl = async () => 'http://127.0.0.1:19998'
+
+  const userLengths = []
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    const userMsg = body.messages?.find(m => m.role === 'user')?.content ?? ''
+    userLengths.push(userMsg.length)
+    if (userLengths.length === 1) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: 'request (3118 tokens) exceeds the available context size (2048 tokens), try increasing it',
+            type: 'exceed_context_size_error',
+            n_prompt_tokens: 3118,
+            n_ctx: 2048,
+          },
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: 'Ran pwsh build script and saw 2 warnings.' } }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }
+
+  const largeCard = {
+    cardIdx: 52,
+    startEventId: 306,
+    endEventId: 307,
+    kind: 'action',
+    tool: 'pwsh',
+    callText: 'a'.repeat(5000),
+    resText: 'b'.repeat(5000),
+    compactBefore: false,
+  }
+  const micro = await runtime.summarize(largeCard)
+  assert.equal(micro, '#52 [pwsh] Ran pwsh build script and saw 2 warnings.')
+  assert.equal(userLengths.length, 2)
+  assert.ok(userLengths[1] < userLengths[0], `expected shrunk prompt (${userLengths[1]} < ${userLengths[0]})`)
+
+  // Non-context HTTP 400 errors should not be retried.
+  let nonCtxCalls = 0
+  globalThis.fetch = async () => {
+    nonCtxCalls++
+    return new Response(
+      JSON.stringify({ error: { code: 400, message: 'bad request', type: 'invalid_request_error' } }),
+      { status: 400, headers: { 'content-type': 'application/json' } },
+    )
+  }
+  await assert.rejects(() => runtime.summarize(largeCard), /Summarizer HTTP 400:.*invalid_request_error/)
+  assert.equal(nonCtxCalls, 1)
+})

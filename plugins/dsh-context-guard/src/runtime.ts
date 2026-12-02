@@ -33,6 +33,34 @@ export interface GuardInferenceClient {
 }
 
 export const DEFAULT_INFERENCE_TIMEOUT_MS = 60_000
+export const DEFAULT_SUMMARIZER_CTX_SIZE = 8192
+
+class LlamaHttpError extends Error {
+  constructor(
+    readonly label: string,
+    readonly status: number,
+    readonly responseText: string,
+  ) {
+    super(`${label} HTTP ${status}: ${responseText}`)
+    this.name = 'LlamaHttpError'
+  }
+}
+
+function parseExceedContextSizeError(err: unknown): { nPromptTokens: number; nCtx: number } | null {
+  if (!(err instanceof LlamaHttpError) || err.status !== 400) return null
+  try {
+    const parsed = JSON.parse(err.responseText) as {
+      error?: { type?: string; n_prompt_tokens?: unknown; n_ctx?: unknown }
+    }
+    const e = parsed?.error
+    if (e?.type !== 'exceed_context_size_error') return null
+    const nPromptTokens = typeof e.n_prompt_tokens === 'number' && Number.isFinite(e.n_prompt_tokens) ? e.n_prompt_tokens : 0
+    const nCtx = typeof e.n_ctx === 'number' && Number.isFinite(e.n_ctx) ? e.n_ctx : 0
+    return { nPromptTokens, nCtx }
+  } catch {
+    return null
+  }
+}
 
 export interface LlamaRuntimeOptions {
   storeRoot: string
@@ -367,7 +395,7 @@ export class LlamaGuardRuntime implements GuardInferenceClient {
       getBin,
       signal => this.ensureModelAsset('summarizer', signal),
       opts.summarizerModelPath,
-      ['-c', '2048'],
+      ['-c', String(DEFAULT_SUMMARIZER_CTX_SIZE)],
       opts.gpuLayers,
     )
     this.embServer = new ManagedLlamaServer(
@@ -560,7 +588,7 @@ export class LlamaGuardRuntime implements GuardInferenceClient {
         signal: combinedSignal,
         body: JSON.stringify(body),
       })
-      if (!res.ok) throw new Error(`${label} HTTP ${res.status}: ${await res.text()}`)
+      if (!res.ok) throw new LlamaHttpError(label, res.status, await res.text())
       return await res.json()
     } catch (err) {
       if (timeoutSignal.aborted && !signal?.aborted) {
@@ -574,24 +602,42 @@ export class LlamaGuardRuntime implements GuardInferenceClient {
   async summarize(card: ExtractedCard, signal?: AbortSignal): Promise<string> {
     if (card.kind === 'constraint') return formatMicroCard(card, '')
     const base = await this.sumServer.ensureUrl(signal)
-    const spec = buildSummarizerInput(card)
-    const j = (await this.postJson(
-      this.sumServer,
-      `${base}/v1/chat/completions`,
-      {
-        messages: [
-          { role: 'system', content: spec.system },
-          { role: 'user', content: spec.user },
-        ],
-        max_tokens: spec.maxTokens,
-        temperature: 0,
-        chat_template_kwargs: { enable_thinking: false },
-      },
-      'Summarizer',
-      signal,
-    )) as { choices?: Array<{ message?: { content?: string } }> }
-    const content = j.choices?.[0]?.message?.content ?? ''
-    return formatMicroCard(card, content)
+    let scale = 1
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const spec = buildSummarizerInput(card, scale)
+      try {
+        const j = (await this.postJson(
+          this.sumServer,
+          `${base}/v1/chat/completions`,
+          {
+            messages: [
+              { role: 'system', content: spec.system },
+              { role: 'user', content: spec.user },
+            ],
+            max_tokens: spec.maxTokens,
+            temperature: 0,
+            chat_template_kwargs: { enable_thinking: false },
+          },
+          'Summarizer',
+          signal,
+        )) as { choices?: Array<{ message?: { content?: string } }> }
+        const content = j.choices?.[0]?.message?.content ?? ''
+        return formatMicroCard(card, content)
+      } catch (err) {
+        const ctxErr = parseExceedContextSizeError(err)
+        if (!ctxErr || attempt === 2) throw err
+        // Leave headroom for system prompt, chat template overhead, and generated max_tokens.
+        const overheadTokens = spec.maxTokens + 192
+        const targetPromptTokens = ctxErr.nCtx > overheadTokens ? ctxErr.nCtx - overheadTokens : Math.floor(ctxErr.nCtx * 0.6)
+        const ratio = ctxErr.nPromptTokens > 0 && targetPromptTokens > 0
+          ? (targetPromptTokens / ctxErr.nPromptTokens) * 0.8
+          : 0.5
+        const nextScale = Math.max(0.05, Math.min(scale * 0.75, scale * ratio))
+        if (nextScale >= scale) throw err
+        scale = nextScale
+      }
+    }
+    throw new Error('Summarizer failed to fit input within context window')
   }
 
   async embed(text: string, signal?: AbortSignal): Promise<Float32Array> {
